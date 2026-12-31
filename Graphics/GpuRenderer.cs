@@ -201,10 +201,12 @@ public class GpuRenderer : TransparentRenderer
         try
         {
             Context.EndDraw();
-            SwapChain.Present(1, PresentFlags.None);
+            var presentResult = SwapChain.Present(1, PresentFlags.None);
+            Occluded = presentResult.Code == DxgiStatusOccluded;
         }
         catch (Exception ex)
         {
+            Occluded = false;
             _ready = false;
             GraphicsLog.Write("GPU Present 失败，回退 CPU：" + ex.Message);
             DisposeD2D();

@@ -13,6 +13,7 @@ namespace JipperKeyViewer.Graphics;
 public sealed class GpuDCompOverlayRenderer : GpuRenderer
 {
     private ID3D11Texture2D? _offscreen;
+    private ID3D11Texture2D[]? _backBuffers;
     private IDXGISwapChain3? _swap3;
     private IDCompositionDevice? _dcomp;
     private IDCompositionTarget? _dcompTarget;
@@ -96,6 +97,11 @@ public sealed class GpuDCompOverlayRenderer : GpuRenderer
         Target = null;
         _offscreen?.Dispose();
         _offscreen = null;
+        if (_backBuffers != null)
+        {
+            foreach (var buffer in _backBuffers) buffer?.Dispose();
+            _backBuffers = null;
+        }
         _dcompVisual = null;
         _dcompTarget = null;
         _dcomp = null;
@@ -112,8 +118,19 @@ public sealed class GpuDCompOverlayRenderer : GpuRenderer
         Context.EndDraw();
         ID3D11DeviceContext ctx = D3DDeviceContext!;
         uint idx = _swap3.CurrentBackBufferIndex;
-        using ID3D11Texture2D buffer = SwapChain.GetBuffer<ID3D11Texture2D>(idx);
+
+        // 交换链 back buffer 的 COM 包装每帧复用，避免 Present 路径反复 GetBuffer。
+        var buffers = _backBuffers;
+        if (buffers == null)
+        {
+            buffers = new ID3D11Texture2D[2];
+            for (uint i = 0; i < buffers.Length; i++)
+                buffers[i] = SwapChain.GetBuffer<ID3D11Texture2D>(i);
+            _backBuffers = buffers;
+        }
+        ID3D11Texture2D buffer = buffers[idx];
         ctx.CopyResource(buffer, _offscreen);
-        SwapChain.Present(1, PresentFlags.None);
+        var presentResult = SwapChain.Present(1, PresentFlags.None);
+        Occluded = presentResult.Code == DxgiStatusOccluded;
     }
 }

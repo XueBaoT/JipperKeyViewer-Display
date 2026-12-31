@@ -72,10 +72,17 @@ public sealed class KeyboardHook : IDisposable
     private uint _hookThreadId;
 
 
-    public readonly ConcurrentDictionary<int, bool> Pressed = new();
+    private const int MaxVk = 256;
+
+    // 钩子线程只写、渲染线程只读，用数组 + Volatile 替代 ConcurrentDictionary。
+    private volatile bool[] _pressed = new bool[MaxVk];
+
+    private long _lastEventTick;
+    private readonly AutoResetEvent _inputEvent = new(false);
 
 
     private readonly ConcurrentQueue<long> _kpsTimes = new();
+    private long _lastPerKeyTrim;
 
 
     private long _totalCount;
@@ -104,7 +111,7 @@ public sealed class KeyboardHook : IDisposable
     private volatile int _captureVk;
 
 
-    private volatile HashSet<int> _registeredVks = new();
+    private volatile bool[] _registeredVks = new bool[MaxVk];
 
 
     public event Action<KeyCode>? KeyDown;
@@ -114,22 +121,42 @@ public sealed class KeyboardHook : IDisposable
     public event Action<int, bool>? GhostKeyChanged;
 
 
-    private volatile Dictionary<int, int> _ghostVks = new();
-    private readonly ConcurrentDictionary<int, bool> _ghostPressed = new();
+    private volatile int[] _ghostVks = CreateGhostIndex();
+    private readonly bool[] _ghostState = new bool[MaxVk];
+
+    private static int[] CreateGhostIndex()
+    {
+        var arr = new int[MaxVk];
+        Array.Fill(arr, -1);
+        return arr;
+    }
+
+
+    public bool IsPressed(int vk)
+    {
+        var pressed = _pressed;
+        return (uint)vk < (uint)pressed.Length && Volatile.Read(ref pressed[vk]);
+    }
+
+
+    // 渲染线程空闲时可以等待该事件，按键状态变化立即唤醒。
+    public nint InputHandle => _inputEvent.SafeWaitHandle.DangerousGetHandle();
+
+    public long LastEventTick => Volatile.Read(ref _lastEventTick);
 
 
     public void RegisterGhostKeys(IEnumerable<KeyCode> ghostKeys)
     {
-        var map = new Dictionary<int, int>();
+        var map = CreateGhostIndex();
         int idx = 0;
         foreach (var k in ghostKeys)
         {
             int vk = k.ToVk();
-            if (vk != 0 && !map.ContainsKey(vk)) map[vk] = idx;
+            if (vk != 0 && (uint)vk < MaxVk && map[vk] < 0) map[vk] = idx;
             idx++;
         }
         _ghostVks = map;
-        _ghostPressed.Clear();
+        Array.Clear(_ghostState);
     }
 
     public KeyboardHook()
@@ -140,16 +167,17 @@ public sealed class KeyboardHook : IDisposable
 
     public void RegisterKeys(IEnumerable<KeyCode> keys)
     {
-        var set = new HashSet<int>();
+        var set = new bool[MaxVk];
         foreach (var k in keys)
         {
             int vk = k.ToVk();
-            if (vk != 0) set.Add(vk);
+            if (vk != 0 && (uint)vk < MaxVk) set[vk] = true;
         }
         _registeredVks = set;
 
-        foreach (var vk in Pressed.Keys.ToList())
-            if (!set.Contains(vk)) Pressed.TryRemove(vk, out _);
+        var pressed = _pressed;
+        for (int vk = 0; vk < MaxVk; vk++)
+            if (pressed[vk] && !set[vk]) Volatile.Write(ref pressed[vk], false);
     }
 
     public bool Enabled
@@ -158,7 +186,7 @@ public sealed class KeyboardHook : IDisposable
         set
         {
             _enabled = value;
-            if (!value) Pressed.Clear();
+            if (!value) _pressed = new bool[MaxVk];
         }
     }
 
@@ -180,6 +208,7 @@ public sealed class KeyboardHook : IDisposable
 
     private void HookThreadMain()
     {
+        try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch { }
         _hookThreadId = GetCurrentThreadId();
         nint mod = GetModuleHandleW(null);
         _hook = SetWindowsHookExW(WH_KEYBOARD_LL, _proc, mod, 0);
@@ -208,7 +237,7 @@ public sealed class KeyboardHook : IDisposable
             _hookThread = null;
             _hookThreadId = 0;
         }
-        Pressed.Clear();
+        _pressed = new bool[MaxVk];
     }
 
 
@@ -234,36 +263,46 @@ public sealed class KeyboardHook : IDisposable
             }
 
             KeyCode kc = KeyCodeHelper.FromVk(vk);
+            bool[] registeredVks = _registeredVks;
+            bool registered = (uint)vk < (uint)registeredVks.Length && registeredVks[vk];
+            bool[] pressed = _pressed;
 
 
-            if (kc == KeyCode.None || !_registeredVks.Contains(vk))
+            if (kc == KeyCode.None || !registered)
             {
-                if (_ghostVks.TryGetValue(vk, out int gi))
+                int[] ghosts = _ghostVks;
+                int gi = (uint)vk < (uint)ghosts.Length ? ghosts[vk] : -1;
+                if (gi >= 0 && (uint)vk < (uint)_ghostState.Length)
                 {
                     bool nowGhost = !isUp;
-                    bool prevGhost = _ghostPressed.TryGetValue(vk, out bool gp) && gp;
+                    bool prevGhost = _ghostState[vk];
                     if (nowGhost != prevGhost)
                     {
-                        _ghostPressed[vk] = nowGhost;
+                        _ghostState[vk] = nowGhost;
+                        Volatile.Write(ref _lastEventTick, Environment.TickCount64);
+                        _inputEvent.Set();
                         GhostKeyChanged?.Invoke(gi, nowGhost);
                     }
                 }
             }
 
 
-            if (kc != KeyCode.None && _registeredVks.Contains(vk))
+            if (kc != KeyCode.None && registered && (uint)vk < (uint)pressed.Length)
             {
                 bool nowPressed = !isUp;
-                bool prev = Pressed.TryGetValue(vk, out bool p) && p;
+                bool prev = Volatile.Read(ref pressed[vk]);
                 if (nowPressed != prev)
                 {
-                    Pressed[vk] = nowPressed;
+                    Volatile.Write(ref pressed[vk], nowPressed);
+                    long now = Environment.TickCount64;
+                    Volatile.Write(ref _lastEventTick, now);
+                    _inputEvent.Set();
                     if (nowPressed)
                     {
-                        _kpsTimes.Enqueue(Environment.TickCount64);
+                        _kpsTimes.Enqueue(now);
                         if (_trackPerKeyKps)
                             _keyPressTimes.GetOrAdd(vk, _ => new ConcurrentQueue<long>())
-                                .Enqueue(Environment.TickCount64);
+                                .Enqueue(now);
                         Interlocked.Increment(ref _totalCount);
                         _keyCounts.AddOrUpdate(vk, 1L, (_, c) => c + 1L);
                         KeyDown?.Invoke(kc);
@@ -283,11 +322,23 @@ public sealed class KeyboardHook : IDisposable
     {
         get
         {
-            long now = Environment.TickCount64;
-            while (_kpsTimes.TryPeek(out long t) && now - t > 1000)
-                _kpsTimes.TryDequeue(out _);
+            TrimKps();
             return _kpsTimes.Count;
         }
+    }
+
+
+    // 主循环空闲跳帧时也定期调用，避免窗口最小化/遮挡时 KPS 队列无界增长。
+    public void TrimKps()
+    {
+        long now = Environment.TickCount64;
+        while (_kpsTimes.TryPeek(out long t) && now - t > 1000)
+            _kpsTimes.TryDequeue(out _);
+
+        if (!_trackPerKeyKps || now - Volatile.Read(ref _lastPerKeyTrim) < 1000) return;
+        Volatile.Write(ref _lastPerKeyTrim, now);
+        foreach (var q in _keyPressTimes.Values)
+            while (q.TryPeek(out long t) && now - t > 1000) q.TryDequeue(out _);
     }
 
 

@@ -42,9 +42,24 @@ public sealed class KeyRenderer
     private readonly ConcurrentQueue<(bool Down, int Index)> _ghostEvents = new();
     private long _lastUpdateMs;
     private float _frameAlpha = 1f;
+    private bool _pressAnimAnimating;
+
+    private LayoutDef? _layoutDef;
+    private int _maxRow;
+
+    // 动态文本（每键计数/KPS/Total）按固定频率刷新，避免每次按键都重新光栅化文字。
+    private const int DynamicTextRefreshMs = 80;
+    private string[] _countTexts = Array.Empty<string>();
+    private string _kpsText = "0";
+    private string _totalText = "0";
+    private long _textsRefreshedAt = -1000;
 
     public int WindowWidth { get; private set; } = 442;
     public int WindowHeight { get; private set; } = 56;
+
+    // 画面是否仍在变化：按压动画过渡中、键雨存活或有待处理事件。
+    public bool HasActiveVisualState =>
+        _pressAnimAnimating || _rain.HasActive || !_rainEvents.IsEmpty || !_ghostEvents.IsEmpty;
 
     private KeyCode[] _keys = Array.Empty<KeyCode>();
     private string[] _keyTexts = Array.Empty<string>();
@@ -250,6 +265,14 @@ public sealed class KeyRenderer
         var ghostArr = _cfg.EnsureCurrentGhostKeys(_keys.Length);
         _hook.RegisterGhostKeys(ghostArr.Select(g => (KeyCode)g));
 
+        _maxRow = 0;
+        for (int i = 0; i < _slots.Length; i++)
+            if (_slots[i].Row > _maxRow) _maxRow = _slots[i].Row;
+        _layoutDef = def;
+        _countTexts = new string[_slots.Length];
+        _textsRefreshedAt = -1000;
+        _pressAnimAnimating = false;
+
         _rain.Enabled = _cfg.RainEnabled && layout is not 108 and not 75 and not 60;
         _rain.FadeOnRelease = _cfg.EnableRainFade;
         _rain.FadeDuration = _cfg.RainFadeDuration;
@@ -276,8 +299,7 @@ public sealed class KeyRenderer
             height = def.FixedHeight!.Value * s;
             if (_cfg.RainEnabled && def.SupportsRain)
             {
-                int maxRowX = _slots.Length == 0 ? 0 : _slots.Max(x => x.Row);
-                height += RainZoneHeight(maxRowX) * s;
+                height += RainZoneHeight(_maxRow) * s;
             }
         }
         else
@@ -292,8 +314,7 @@ public sealed class KeyRenderer
             if (info && !inlineInfo) height += 6f * s + SlimHeight * s;
             if (_cfg.RainEnabled)
             {
-                int maxRow = _slots.Length == 0 ? 0 : _slots.Max(x => x.Row);
-                height += RainZoneHeight(maxRow) * s;
+                height += RainZoneHeight(_maxRow) * s;
             }
         }
 
@@ -418,9 +439,9 @@ public sealed class KeyRenderer
         bool k4 = LayoutGeometry.Is4K(_cfg.KeyLayout);
         bool k5 = LayoutGeometry.Is5K(_cfg.KeyLayout);
         float gap = Gap * s * scale;
-        var layoutDef = Layouts.Get(_cfg.KeyLayout);
+        var layoutDef = _layoutDef ?? Layouts.Get(_cfg.KeyLayout);
         bool isFull = layoutDef.IsFullKeyboard;
-        int maxRow = isFull ? -1 : (_slots.Length == 0 ? 0 : _slots.Max(x => x.Row));
+        int maxRow = isFull ? -1 : _maxRow;
         bool inlineInfo = layoutDef.InlineInfo;
 
         bool info = (_cfg.ShowKps || _cfg.ShowTotal) && !_cfg.StreamerMode;
@@ -431,10 +452,12 @@ public sealed class KeyRenderer
 
         long now = Environment.TickCount64;
         if (_lastUpdateMs == 0) _lastUpdateMs = now;
-        float dt = now - _lastUpdateMs;
+        // 空闲跳帧后 dt 可能很大，钳制避免动画/键雨瞬间跳变。
+        float dt = Math.Clamp(now - _lastUpdateMs, 0, 50);
         _lastUpdateMs = now;
 
         UpdateFrameState(isFull, dt);
+        RefreshDynamicTexts(now);
 
         float outlineW = 1.5f * s * scale;
 
@@ -482,16 +505,20 @@ public sealed class KeyRenderer
         {
             float dur = Math.Clamp(_cfg.PressAnimationDuration, 10f, 2000f) / 1000f;
             float step = (dt / 1000f) / dur;
+            bool animating = false;
             for (int i = 0; i < _slots.Length; i++)
             {
                 bool pr = _slots[i].Key != KeyCode.None && IsPressed(_slots[i].Key);
                 if (pr) _pressAnim[i] = Math.Min(1f, _pressAnim[i] + step);
                 else _pressAnim[i] = Math.Max(0f, _pressAnim[i] - step);
+                if (_pressAnim[i] > 0f && _pressAnim[i] < 1f) animating = true;
             }
+            _pressAnimAnimating = animating;
         }
         else if (_pressAnim.Length > 0)
         {
             Array.Clear(_pressAnim, 0, _pressAnim.Length);
+            _pressAnimAnimating = false;
         }
 
         if (_cfg.RainEnabled && !isFull)
@@ -526,6 +553,31 @@ public sealed class KeyRenderer
             while (_ghostEvents.TryDequeue(out _)) { }
         }
 
+    }
+
+
+    private void RefreshDynamicTexts(long now)
+    {
+        if (now - _textsRefreshedAt < DynamicTextRefreshMs) return;
+        _textsRefreshedAt = now;
+        int n = _slots.Length;
+        if (_countTexts.Length != n) _countTexts = new string[n];
+        bool sep = _cfg.ThousandSeparator;
+
+        bool full = _layoutDef?.IsFullKeyboard ?? false;
+        if (!full && !_cfg.HideMainKeyCount)
+        {
+            bool perKeyKps = _cfg.PerKeyKps;
+            for (int i = 0; i < n; i++)
+            {
+                var key = _slots[i].Key;
+                long cnt = key == KeyCode.None ? 0
+                    : (perKeyKps ? _hook.GetPerKeyKps(key) : _hook.GetKeyCount(key));
+                _countTexts[i] = CountFormatter.Format(cnt, sep);
+            }
+        }
+        _kpsText = CountFormatter.Format(_hook.Kps, sep);
+        _totalText = CountFormatter.Format(_hook.TotalCount, sep);
     }
 
 
@@ -613,11 +665,11 @@ public sealed class KeyRenderer
                     r.DrawText(label, keyLabelRect, text, labelFs * s * scale,
                         maxWidth: cell.Width - 4f * s * scale, TextAlign.Top, _cfg.FontStyleFlags,
                         TextFx(labelFs * s * scale, pressed));
-                    long cnt = _cfg.PerKeyKps ? _hook.GetPerKeyKps(key) : _hook.GetKeyCount(key);
+                    string countText = si < _countTexts.Length ? _countTexts[si] : "0";
                     Rect keyCountRect = new(cell.X, cell.Y + cell.Height - 2f * s * scale - 16f * s * scale,
                         cell.Width, 16f * s * scale);
                     float countFs = Math.Min(labelFs, 16f / 1.2f) * s * scale;
-                    r.DrawText(CountFormatter.Format(cnt, _cfg.ThousandSeparator), keyCountRect, text, countFs,
+                    r.DrawText(countText, keyCountRect, text, countFs,
                         maxWidth: cell.Width - 4f * s * scale, TextAlign.Top, _cfg.FontStyleFlags,
                         TextFx(countFs, pressed));
                 }
@@ -642,11 +694,11 @@ public sealed class KeyRenderer
                 if (_cfg.PerKeyFontSize[^1] > 0) totalFs = _cfg.PerKeyFontSize[^1] * s * scale;
             }
             if (_cfg.ShowKps)
-                DrawInfoText(r, kpsRect, kpsTextColor, kpsFs, _cfg.KpsLabel, _hook.Kps, inlineInfo || k4 || k5,
-                    _cfg.HideKpsTotalLabel, s, scale, _cfg.ThousandSeparator, _cfg.FontStyleFlags, TextFx(kpsFs));
+                DrawInfoText(r, kpsRect, kpsTextColor, kpsFs, _cfg.KpsLabel, _kpsText, inlineInfo || k4 || k5,
+                    _cfg.HideKpsTotalLabel, s, scale, _cfg.FontStyleFlags, TextFx(kpsFs));
             if (_cfg.ShowTotal)
-                DrawInfoText(r, totalRect, totalTextColor, totalFs, _cfg.TotalLabel, _hook.TotalCount, inlineInfo || k4 || k5,
-                    _cfg.HideKpsTotalLabel, s, scale, _cfg.ThousandSeparator, _cfg.FontStyleFlags, TextFx(totalFs));
+                DrawInfoText(r, totalRect, totalTextColor, totalFs, _cfg.TotalLabel, _totalText, inlineInfo || k4 || k5,
+                    _cfg.HideKpsTotalLabel, s, scale, _cfg.FontStyleFlags, TextFx(totalFs));
 
     }
 
@@ -677,6 +729,10 @@ public sealed class KeyRenderer
             float rainW = sSlot.Row switch { 0 => _cfg.RainWidthRow1, 1 => _cfg.RainWidthRow2, _ => _cfg.RainWidthRow3 } * s * scale;
             float rainX = cx - rainW / 2f;
 
+            // 同一槽位内装饰参数只与行/是否补拍有关，按快照算一次即可。
+            var normalDeco = RainDecor(snap.Row, s, scale, false);
+            var ghostDeco = RainDecor(snap.Row, s, scale, true);
+
             foreach (var d in snap.Drops)
             {
                 if (d.removed || d.renderH <= 0f || d.alpha <= 0f) continue;
@@ -703,7 +759,7 @@ public sealed class KeyRenderer
 
                 float alpha = d.alpha * windowOpacity;
                 if (alpha <= 0f) continue;
-                var deco = RainDecor(snap.Row, s, scale, d.isGhost);
+                var deco = d.isGhost ? ghostDeco : normalDeco;
                 if (deco.Shadow && deco.ShadowColor.A > 0f)
                     r.DrawRainBar(new Rect(rainRect.X + deco.ShadowX, rainRect.Y + deco.ShadowY,
                         rainRect.Width, rainRect.Height), deco.ShadowColor, alpha, dNear, dFar, d.height, d.fadePx);
@@ -873,15 +929,15 @@ public sealed class KeyRenderer
 
 
     private static void DrawInfoText(IRenderBackend r, Rect rect, Color4 color, float fs,
-        string label, long value, bool inlineInfo, bool hideLabel, float s, float scale,
-        bool thousandSep, int fontStyleFlags, Graphics.TextStyleFx fx = default)
+        string label, string value, bool inlineInfo, bool hideLabel, float s, float scale,
+        int fontStyleFlags, Graphics.TextStyleFx fx = default)
     {
         if (inlineInfo)
         {
             if (hideLabel)
             {
                 Rect valueRect = TextLayout.InlineValueRect(rect, s, scale);
-                r.DrawText(CountFormatter.Format(value, thousandSep), valueRect, color, fs,
+                r.DrawText(value, valueRect, color, fs,
                     maxWidth: rect.Width - 4f * s * scale, TextAlign.Center, fontStyleFlags, fx);
                 return;
             }
@@ -889,7 +945,7 @@ public sealed class KeyRenderer
             r.DrawText(label, topRect, color, fs, maxWidth: rect.Width - 4f * s * scale, TextAlign.Top, fontStyleFlags, fx);
             Rect bottomRect = TextLayout.InlineCountRect(rect, s, scale);
             float cfs = TextLayout.InlineCountFontSize(fs, s, scale);
-            r.DrawText(CountFormatter.Format(value, thousandSep), bottomRect, color, cfs,
+            r.DrawText(value, bottomRect, color, cfs,
                 maxWidth: rect.Width - 4f * s * scale, TextAlign.Top, fontStyleFlags, fx);
         }
         else
@@ -899,7 +955,7 @@ public sealed class KeyRenderer
             var (left, right) = TextLayout.SlimColumns(rect, s, scale);
             r.DrawText(label, left, color, cfs, maxWidth: Math.Max(8f, left.Width - 4f * s * scale),
                 TextAlign.Left, fontStyleFlags, fx, baselineY: baselineY);
-            r.DrawText(CountFormatter.Format(value, thousandSep), right, color, cfs,
+            r.DrawText(value, right, color, cfs,
                 maxWidth: Math.Max(8f, right.Width - 4f * s * scale), TextAlign.Right, fontStyleFlags, fx,
                 baselineY: baselineY);
         }
@@ -966,7 +1022,7 @@ public sealed class KeyRenderer
     {
         int vk = k.ToVk();
         if (vk == 0) return false;
-        return _hook.Pressed.TryGetValue(vk, out bool p) && p;
+        return _hook.IsPressed(vk);
     }
 
     private static Color4 ScaleAlpha(Color4 c, float a)

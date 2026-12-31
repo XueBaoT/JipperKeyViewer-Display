@@ -56,6 +56,9 @@ public sealed class RainSystem
     private readonly HashSet<int> _activeSet = new();
     private readonly object _lock = new();
 
+    // 雨滴对象池：高频输入时避免每次按键都分配新对象。
+    private readonly Stack<RainDrop> _pool = new();
+
     private readonly RainDrop[][] _snapshotDrops;
     private readonly List<RainSnapshot> _snapshotBuffer = new();
 
@@ -97,7 +100,12 @@ public sealed class RainSystem
         {
             _active.Clear();
             _activeSet.Clear();
-            for (int i = 0; i < _drops.Length; i++) _drops[i].Clear();
+            for (int i = 0; i < _drops.Length; i++)
+            {
+                var list = _drops[i];
+                for (int j = 0; j < list.Count; j++) _pool.Push(list[j]);
+                list.Clear();
+            }
         }
     }
 
@@ -122,26 +130,36 @@ public sealed class RainSystem
             }
 
             var list = _drops[slotIndex];
-            if (list.Count >= MaxLiveDropsPerKey) list.RemoveAt(0);
+            if (list.Count >= MaxLiveDropsPerKey)
+            {
+                _pool.Push(list[0]);
+                list.RemoveAt(0);
+            }
 
             Color4 color;
             if (ghost) color = GhostColorForRow?.Invoke(row) ?? Rain1Color;
             else color = ColorForSlot?.Invoke(slotIndex)
                          ?? (row == 0 ? Rain1Color : row == 1 ? Rain2Color : Rain3Color);
 
-            list.Add(new RainDrop
-            {
-                elapsedMs = 0f,
-                startY = startY,
-                speed = Math.Max(1e-3f, speed) / 300f,
-                height = Math.Clamp(height, 1f, 2000f),
-                fadePx = Math.Clamp(fadePx, 0f, 200f),
-                width = Math.Clamp(width, 1f, 2000f),
-                growing = true,
-                alpha = 1f,
-                isGhost = ghost,
-                MainColor = color,
-            });
+            var drop = _pool.Count > 0 ? _pool.Pop() : new RainDrop();
+            drop.elapsedMs = 0f;
+            drop.startY = startY;
+            drop.speed = Math.Max(1e-3f, speed) / 300f;
+            drop.height = Math.Clamp(height, 1f, 2000f);
+            drop.fadePx = Math.Clamp(fadePx, 0f, 200f);
+            drop.width = Math.Clamp(width, 1f, 2000f);
+            drop.drawH = 0f;
+            drop.renderH = 0f;
+            drop.finalSizeY = 0f;
+            drop.releaseY = 0f;
+            drop.growing = true;
+            drop.fadingOut = false;
+            drop.fadeTimer = 0f;
+            drop.alpha = 1f;
+            drop.removed = false;
+            drop.isGhost = ghost;
+            drop.MainColor = color;
+            list.Add(drop);
 
             if (_activeSet.Add(slotIndex))
             {
@@ -189,9 +207,9 @@ public sealed class RainSystem
                 for (int j = list.Count - 1; j >= 0; j--)
                 {
                     var d = list[j];
-                    if (d.removed) { list.RemoveAt(j); continue; }
+                    if (d.removed) { list.RemoveAt(j); _pool.Push(d); continue; }
                     StepDrop(d, dtMs, si);
-                    if (d.removed) list.RemoveAt(j);
+                    if (d.removed) { list.RemoveAt(j); _pool.Push(d); }
                 }
                 if (list.Count == 0)
                 {

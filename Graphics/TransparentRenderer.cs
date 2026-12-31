@@ -93,14 +93,118 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         public int W;
         public int H;
         public byte[] Pixels = Array.Empty<byte>();
-        public LinkedListNode<string>? Node;
+        public LinkedListNode<SpriteKey>? Node;
+    }
+
+
+    private readonly struct FxKey : IEquatable<FxKey>
+    {
+        private readonly byte _flags;
+        private readonly uint _outlineColor;
+        private readonly int _outlinePx10;
+        private readonly uint _shadowColor;
+        private readonly int _shadowX10;
+        private readonly int _shadowY10;
+        private readonly int _shadowSoft10;
+        private readonly uint _gradLeft;
+        private readonly uint _gradRight;
+
+        public FxKey(TextStyleFx fx)
+        {
+            _flags = (byte)((fx.Outline ? 1 : 0) | (fx.Shadow ? 2 : 0) | (fx.TextGradient ? 4 : 0));
+            _outlineColor = Pack(fx.OutlineColor);
+            _outlinePx10 = ToTenth(fx.OutlinePx);
+            _shadowColor = Pack(fx.ShadowColor);
+            _shadowX10 = ToTenth(fx.ShadowX);
+            _shadowY10 = ToTenth(fx.ShadowY);
+            _shadowSoft10 = ToTenth(fx.ShadowSoftPx);
+            _gradLeft = Pack(fx.GradientLeft);
+            _gradRight = Pack(fx.GradientRight);
+        }
+
+        public bool Equals(FxKey other) =>
+            _flags == other._flags && _outlineColor == other._outlineColor &&
+            _outlinePx10 == other._outlinePx10 && _shadowColor == other._shadowColor &&
+            _shadowX10 == other._shadowX10 && _shadowY10 == other._shadowY10 &&
+            _shadowSoft10 == other._shadowSoft10 && _gradLeft == other._gradLeft &&
+            _gradRight == other._gradRight;
+
+        public override bool Equals(object? obj) => obj is FxKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var h = new HashCode();
+            h.Add(_flags);
+            h.Add(_outlineColor);
+            h.Add(_outlinePx10);
+            h.Add(_shadowColor);
+            h.Add(_shadowX10);
+            h.Add(_shadowY10);
+            h.Add(_shadowSoft10);
+            h.Add(_gradLeft);
+            h.Add(_gradRight);
+            return h.ToHashCode();
+        }
+    }
+
+
+    // 结构化缓存 key：避免每帧为每段文本拼接超长字符串。
+    private readonly struct SpriteKey : IEquatable<SpriteKey>
+    {
+        private readonly string _font;
+        private readonly string _text;
+        private readonly int _size10;
+        private readonly uint _color;
+        private readonly int _style;
+        private readonly FxKey _fx;
+
+        public SpriteKey(string font, string text, int size10, uint color, int style, in FxKey fx)
+        {
+            _font = font;
+            _text = text;
+            _size10 = size10;
+            _color = color;
+            _style = style;
+            _fx = fx;
+        }
+
+        public bool Equals(SpriteKey other) =>
+            _size10 == other._size10 && _color == other._color && _style == other._style &&
+            _fx.Equals(other._fx) &&
+            string.Equals(_text, other._text, StringComparison.Ordinal) &&
+            string.Equals(_font, other._font, StringComparison.Ordinal);
+
+        public override bool Equals(object? obj) => obj is SpriteKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var h = new HashCode();
+            h.Add(_font);
+            h.Add(_text);
+            h.Add(_size10);
+            h.Add(_color);
+            h.Add(_style);
+            h.Add(_fx);
+            return h.ToHashCode();
+        }
     }
 
     private const int SpriteCacheCapacity = 256;
-    private readonly Dictionary<string, SpriteEntry> _sprites = new();
-    private readonly LinkedList<string> _spriteLru = new();
+    private readonly Dictionary<SpriteKey, SpriteEntry> _sprites = new();
+    private readonly LinkedList<SpriteKey> _spriteLru = new();
+
+    private readonly Dictionary<(string Font, string Text, int Size10, int Style), (float W, float H)> _measures = new();
+    private readonly Dictionary<(string Font, int Size10, int Style), System.Drawing.Font> _fonts = new();
+    private System.Drawing.Bitmap? _measureBitmap;
+    private GdiGraphics? _measureGraphics;
+    private string _textFontName = "default";
 
     public bool Initialized { get; private set; }
+
+    // Present 返回 DXGI_STATUS_OCCLUDED 时置位，主循环据此降低空转频率。
+    public bool Occluded { get; protected set; }
+
+    protected const int DxgiStatusOccluded = unchecked((int)0x087A0001);
 
     private System.Drawing.FontFamily? _textFontFamily;
     private int _textFontVersion = -1;
@@ -116,6 +220,7 @@ public class TransparentRenderer : IRenderBackend, IDisposable
                 _textFontFamily = FontManager.Get(_configFontName)
                     ?? FontManager.Get(FontManager.MapleStoryDisplay)
                     ?? _defaultFamily;
+                _textFontName = _textFontFamily?.Name ?? "default";
             }
             return _textFontFamily;
         }
@@ -123,6 +228,7 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         {
             _textFontFamily = value;
             _textFontVersion = FontManager.Version;
+            _textFontName = value?.Name ?? "default";
         }
     }
 
@@ -138,9 +244,12 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         _sprites.Clear();
         _spriteLru.Clear();
         _textMetrics.Clear();
+        _measures.Clear();
+        foreach (var f in _fonts.Values) f.Dispose();
+        _fonts.Clear();
     }
 
-    private bool TryGetSprite(string key, out (int W, int H, byte[] Pixels) value)
+    private bool TryGetSprite(in SpriteKey key, out (int W, int H, byte[] Pixels) value)
     {
         if (_sprites.TryGetValue(key, out SpriteEntry? entry))
         {
@@ -156,7 +265,7 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         return false;
     }
 
-    private void StoreSprite(string key, int w, int h, byte[] pixels)
+    private void StoreSprite(in SpriteKey key, int w, int h, byte[] pixels)
     {
         if (_sprites.TryGetValue(key, out SpriteEntry? entry))
         {
@@ -175,7 +284,7 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         _sprites[key] = new SpriteEntry { W = w, H = h, Pixels = pixels, Node = node };
         if (_sprites.Count <= SpriteCacheCapacity) return;
 
-        LinkedListNode<string>? last = _spriteLru.Last;
+        LinkedListNode<SpriteKey>? last = _spriteLru.Last;
         if (last == null) return;
         _spriteLru.RemoveLast();
         if (_sprites.Remove(last.Value, out SpriteEntry? evicted))
@@ -700,10 +809,9 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         if ((fontStyleFlags & (128 | 256)) != 0) fs *= 0.65f;
         if (maxWidth > 0f)
         {
-            var (tw, _th, _) = RenderTextSprite(t, fs, color, fontStyleFlags);
+            // 与旧逻辑保持一致：以光栅化后的 sprite 宽度（向上取整 +1）判断是否需要缩字号。
+            float tw = (float)Math.Ceiling(MeasureTextWidth(t, fs, fontStyleFlags)) + 1f;
             if (tw > maxWidth && tw > 0f)
-
-
                 fs = Math.Max(1f, fontSize * (maxWidth / tw));
         }
         var (w, h, px) = RenderTextSprite(t, fs, color, fontStyleFlags, fx);
@@ -755,7 +863,7 @@ public class TransparentRenderer : IRenderBackend, IDisposable
 
     public (float LineHeight, float Ascent) GetTextVerticalMetrics(float fontSize, int fontStyleFlags)
     {
-        string fontName = TextFontFamily?.Name ?? "default";
+        string fontName = _textFontName;
         var key = (fontName, (int)Math.Round(fontSize * 100f), fontStyleFlags);
         if (_textMetrics.TryGetValue(key, out var cached)) return cached;
 
@@ -763,7 +871,7 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         float ascent = fontSize * 0.8f;
         try
         {
-            using var font = CreatePixelFont(fontSize, fontStyleFlags);
+            var font = GetCachedFont(fontSize, fontStyleFlags);
             line = font.GetHeight();
             FontFamily fam = font.FontFamily;
             FontStyle style = font.Style;
@@ -780,6 +888,45 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         _textMetrics[key] = result;
         return result;
     }
+
+
+    private System.Drawing.Font GetCachedFont(float fontSize, int fontStyleFlags)
+    {
+        var key = (_textFontName, ToTenth(fontSize), fontStyleFlags);
+        if (_fonts.TryGetValue(key, out System.Drawing.Font? cached)) return cached;
+
+        if (_fonts.Count >= 96)
+        {
+            foreach (var f in _fonts.Values) f.Dispose();
+            _fonts.Clear();
+        }
+        System.Drawing.Font font = CreatePixelFont(fontSize, fontStyleFlags);
+        _fonts[key] = font;
+        return font;
+    }
+
+
+    private float MeasureTextWidth(string text, float fontSize, int fontStyleFlags)
+        => MeasureText(text, fontSize, fontStyleFlags).Width;
+
+
+    private SizeF MeasureText(string text, float fontSize, int fontStyleFlags)
+    {
+        var key = (_textFontName, text, ToTenth(fontSize), fontStyleFlags);
+        if (_measures.TryGetValue(key, out var cached)) return new SizeF(cached.W, cached.H);
+
+        if (_measureGraphics == null)
+        {
+            _measureBitmap = new System.Drawing.Bitmap(1, 1);
+            _measureGraphics = GdiGraphics.FromImage(_measureBitmap);
+            _measureGraphics.TextRenderingHint = TextRenderingHint.AntiAlias;
+        }
+        var sz = _measureGraphics.MeasureString(text, GetCachedFont(fontSize, fontStyleFlags));
+        if (_measures.Count >= 2048) _measures.Clear();
+        _measures[key] = (sz.Width, sz.Height);
+        return sz;
+    }
+
 
     private System.Drawing.Font CreatePixelFont(float fontSize, int fontStyleFlags)
     {
@@ -863,10 +1010,12 @@ public class TransparentRenderer : IRenderBackend, IDisposable
             }
 
 
-            _swapChain.Present(1, PresentFlags.None);
+            var presentResult = _swapChain.Present(1, PresentFlags.None);
+            Occluded = presentResult.Code == DxgiStatusOccluded;
         }
         catch (Exception ex)
         {
+            Occluded = false;
             GraphicsLog.Write("Present 失败：" + ex.Message);
 
             Resize(_width, _height);
@@ -993,18 +1142,12 @@ public class TransparentRenderer : IRenderBackend, IDisposable
     private (int W, int H, byte[] Pixels) RenderTextSprite(string text, float fontSize, Color4 color, int fontStyleFlags = 0,
         TextStyleFx fx = default)
     {
-        string fam = TextFontFamily?.Name ?? "default";
-
-        string key = $"{fam}|{text}|{fontSize:F1}|{color}|{fontStyleFlags}|{fx.Outline}|{fx.OutlineColor}|{fx.OutlinePx:F1}|{fx.Shadow}|{fx.ShadowColor}|{fx.ShadowX:F1}|{fx.ShadowY:F1}|{fx.ShadowSoftPx:F1}|{fx.TextGradient}|{fx.GradientLeft}|{fx.GradientRight}";
+        var fxKey = new FxKey(fx);
+        var key = new SpriteKey(_textFontName, text, ToTenth(fontSize), Pack(color), fontStyleFlags, fxKey);
         if (TryGetSprite(key, out var cached)) return cached;
 
-        using var font = CreatePixelFont(fontSize, fontStyleFlags);
-        SizeF sz;
-        using (var measure = GdiGraphics.FromImage(new System.Drawing.Bitmap(1, 1)))
-        {
-            measure.TextRenderingHint = TextRenderingHint.AntiAlias;
-            sz = measure.MeasureString(text, font);
-        }
+        var font = GetCachedFont(fontSize, fontStyleFlags);
+        SizeF sz = MeasureText(text, fontSize, fontStyleFlags);
 
 
         if (!fx.Outline && !fx.Shadow)
@@ -1040,9 +1183,8 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         byte[] big = new byte[w2 * h2 * 4];
 
 
-        byte[] body;
-        using (var ssFont = CreatePixelFont(fontSize * ss, fontStyleFlags))
-            body = RenderBodyMaskArray(text, ssFont, w2, h2, padL * ss, padT * ss);
+        byte[] body = RenderBodyMaskArray(text, GetCachedFont(fontSize * ss, fontStyleFlags),
+            w2, h2, padL * ss, padT * ss);
 
 
         if (fx.Shadow)
@@ -1345,6 +1487,10 @@ public class TransparentRenderer : IRenderBackend, IDisposable
         _context?.Dispose(); _context = null;
         _device?.Dispose(); _device = null;
         ClearTextSprites();
+        _measureGraphics?.Dispose();
+        _measureGraphics = null;
+        _measureBitmap?.Dispose();
+        _measureBitmap = null;
     }
 
 
@@ -1357,6 +1503,11 @@ public class TransparentRenderer : IRenderBackend, IDisposable
 
 
     private static byte ToByte(float v) => (byte)Math.Clamp((int)Math.Round(v * 255f), 0, 255);
+
+    private static uint Pack(Color4 c)
+        => ((uint)ToByte(c.R) << 24) | ((uint)ToByte(c.G) << 16) | ((uint)ToByte(c.B) << 8) | ToByte(c.A);
+
+    private static int ToTenth(float v) => (int)MathF.Round(v * 10f);
 
     private static int Clamp(int v, int lo, int hi) => Math.Max(lo, Math.Min(hi, v));
 

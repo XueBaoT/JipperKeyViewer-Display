@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using JipperKeyViewer.Core;
 using JipperKeyViewer.Graphics;
 
 namespace JipperKeyViewer.App;
@@ -15,7 +16,7 @@ internal sealed class PerformanceMonitor
     private double _lastCpuMs;
     private int _frames;
 
-    public void Frame(int kps, long total, int kpsQueue, int perKeyQueue)
+    public void Frame(KeyboardHook? hook)
     {
         long now = Environment.TickCount64;
         if (_startWall == 0)
@@ -32,6 +33,12 @@ internal sealed class PerformanceMonitor
 
         try
         {
+            // 只有到采样点才做队列遍历等昂贵统计。
+            int kps = hook?.Kps ?? 0;
+            long total = hook?.TotalCount ?? 0;
+            int kpsQueue = hook?.KpsQueueLength ?? 0;
+            int perKeyQueue = hook?.PerKeyQueueLength ?? 0;
+
             _process.Refresh();
             double cpuMs = Math.Max(0, ReadCpuMs() - _lastCpuMs);
             double cpuPct = cpuMs / (elapsed * _cores) * 100.0;
